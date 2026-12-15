@@ -1,4 +1,4 @@
-"""ClinicalLens -- medical RAG assistant (Streamlit + Groq). Single-file edition."""
+"""ClinicalLens v2 -- medical RAG assistant (Streamlit + Groq). Single-file edition."""
 from __future__ import annotations
 
 
@@ -16,13 +16,14 @@ APP_NAME = "ClinicalLens"
 # Groq model ids change over time -- check https://console.groq.com/docs/models
 MODELS = [
     "openai/gpt-oss-120b",
-    "openai/gpt-oss-120b",
 ]
 DEFAULT_MODEL = MODELS[0]
 
 CHUNK_SIZE = 900      # characters per chunk
 CHUNK_OVERLAP = 150   # characters shared between neighbouring chunks
 DEFAULT_TOP_K = 5
+ANSWER_STYLES = ["Concise", "Standard", "Detailed"]
+MIN_EVIDENCE = 0.12   # below this retrieval strength the LLM is not called
 
 EXAMPLE_QUESTIONS = [
     "What are first-line drug classes for hypertension?",
@@ -212,10 +213,11 @@ def load_directory(directory: Path) -> list[tuple[str, bytes]]:
 
 # ===== retriever =====
 
+import re
 from dataclasses import dataclass
 
 import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, CountVectorizer, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 
@@ -223,25 +225,67 @@ from sklearn.metrics.pairwise import cosine_similarity
 @dataclass(frozen=True)
 class Hit:
     chunk: Chunk
-    score: float
+    score: float  # TF-IDF cosine similarity (0-1), used for confidence
 
 
 class Retriever:
+    K1, B, RRF_K = 1.5, 0.75, 60
+
     def __init__(self, chunks: list[Chunk]):
         self.chunks = chunks
-        self._vectorizer = TfidfVectorizer(
-            ngram_range=(1, 2), stop_words="english", sublinear_tf=True
-        )
-        self._matrix = (
-            self._vectorizer.fit_transform([c.text for c in chunks]) if chunks else None
-        )
+        self._tfidf = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", sublinear_tf=True)
+        self._counts = CountVectorizer(stop_words="english")
+        self._matrix = None
+        if chunks:
+            texts = [c.text for c in chunks]
+            self._matrix = self._tfidf.fit_transform(texts)
+            tf = self._counts.fit_transform(texts).tocsc()
+            self._tf = tf
+            self._dl = np.asarray(tf.sum(axis=1)).ravel().astype(float)
+            self._avgdl = max(float(self._dl.mean()), 1.0)
+            df = np.asarray((tf > 0).sum(axis=0)).ravel()
+            self._idf = np.log((len(chunks) - df + 0.5) / (df + 0.5) + 1.0)
 
-    def search(self, query: str, k: int = 5, min_score: float = 0.03) -> list[Hit]:
+    def _bm25(self, query: str) -> np.ndarray:
+        scores = np.zeros(len(self.chunks))
+        norm = self.K1 * (1 - self.B + self.B * self._dl / self._avgdl)
+        for j in self._counts.transform([query]).indices:
+            col = self._tf[:, j].toarray().ravel()
+            scores += self._idf[j] * col * (self.K1 + 1) / (col + norm)
+        return scores
+
+    def search(
+        self, query: str, k: int = 5, min_score: float = 0.03, sources: list[str] | None = None
+    ) -> list[Hit]:
         if self._matrix is None or not query.strip():
             return []
-        scores = cosine_similarity(self._vectorizer.transform([query]), self._matrix).ravel()
-        order = np.argsort(scores)[::-1][:k]
-        return [Hit(self.chunks[i], float(scores[i])) for i in order if scores[i] >= min_score]
+        cos = cosine_similarity(self._tfidf.transform([query]), self._matrix).ravel()
+        bm = self._bm25(query)
+
+        allowed = np.ones(len(self.chunks), dtype=bool)
+        if sources:
+            wanted = set(sources)
+            allowed = np.array([c.source in wanted for c in self.chunks])
+        if not allowed.any():
+            return []
+        bm_max = bm[allowed].max()
+        bm_cut = 0.6 * bm_max if bm_max > 0 else np.inf
+
+        candidates = np.where(allowed & ((cos >= min_score) | (bm >= bm_cut)))[0]
+        if len(candidates) == 0:
+            return []
+
+        def ranks(values: np.ndarray) -> dict[int, int]:
+            order = candidates[np.argsort(-values[candidates], kind="stable")]
+            return {int(i): pos + 1 for pos, i in enumerate(order)}
+
+        rank_cos, rank_bm = ranks(cos), ranks(bm)
+        fused = {
+            int(i): 1 / (self.RRF_K + rank_cos[int(i)]) + 1 / (self.RRF_K + rank_bm[int(i)])
+            for i in candidates
+        }
+        best = sorted(fused, key=fused.get, reverse=True)[:k]
+        return [Hit(self.chunks[i], float(cos[i])) for i in best]
 
 
 def retrieval_confidence(hits: list[Hit]) -> float:
@@ -254,6 +298,34 @@ def retrieval_confidence(hits: list[Hit]) -> float:
         return 0.0
     top = [h.score for h in hits[:3]]
     return float(min(1.0, (sum(top) / len(top)) / 0.30))
+
+
+def query_terms(query: str, limit: int = 8) -> list[str]:
+    """Meaningful words from the question, used to highlight source snippets."""
+    terms: list[str] = []
+    for word in re.findall(r"[A-Za-z][A-Za-z0-9-]{3,}", query.lower()):
+        if word not in ENGLISH_STOP_WORDS and word not in terms:
+            terms.append(word)
+    return terms[:limit]
+
+
+# ===== safety =====
+
+import re
+
+PII_PATTERNS = {
+    "email address": re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"),
+    "phone number": re.compile(
+        r"(?:\+\d[\d\s().-]{8,}\d)|(?<!\d)\d{10,13}(?!\d)|(?<!\d)\d{3,4}[-\s]\d{7}(?!\d)"
+    ),
+    "national ID": re.compile(r"(?<!\d)\d{5}-\d{7}-\d(?!\d)"),
+    "medical record number": re.compile(r"\b(?:MRN|patient\s*id|mr\s*#)[\s:#-]*\w+", re.I),
+}
+
+
+def detect_pii(text: str) -> list[str]:
+    """Return the kinds of personal identifiers found in ``text`` (empty if none)."""
+    return [label for label, pattern in PII_PATTERNS.items() if pattern.search(text)]
 
 
 # ===== llm =====
@@ -270,16 +342,24 @@ Answer ONLY using the numbered context passages provided. Never use outside know
 Rules:
 - Cite every factual statement with its passage number, like [1] or [2][3].
 - If the context does not contain enough information, say so clearly.
-- Be concise, structured, and use precise clinical language.
+- Be precise and use clinical language.
 - Do not give patient-specific orders; present evidence and guideline content.
 
 Respond with a single JSON object with exactly these keys:
 {
   "answer": "markdown answer with inline [n] citations",
   "confidence": <integer 0-100: how completely the passages support your answer; stay below 60 if they only partly address the question>,
-  "used_sources": [<passage numbers actually cited>],
-  "limitations": "one short sentence on gaps or caveats, or an empty string"
+  "limitations": "one short sentence on gaps or caveats, or an empty string",
+  "follow_ups": ["up to 3 short follow-up questions a clinician might ask next that these passages could plausibly answer"]
 }"""
+
+STYLE_HINTS = {
+    "Concise": "Style: be brief, at most 120 words, using short bullets.",
+    "Standard": "",
+    "Detailed": "Style: give a thorough answer with short headings and bullet points.",
+}
+
+CITE_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 
 
 def build_context(hits: list[Hit]) -> str:
@@ -288,6 +368,24 @@ def build_context(hits: list[Hit]) -> str:
         page = f", p.{hit.chunk.page}" if hit.chunk.page else ""
         blocks.append(f"[{i}] (Source: {hit.chunk.source}{page})\n{hit.chunk.text}")
     return "\n\n".join(blocks)
+
+
+def extract_citations(answer: str, n_passages: int) -> tuple[str, list[int], bool]:
+    """Return (answer without invalid citations, valid cited numbers, had_invalid)."""
+    valid: set[int] = set()
+    invalid = False
+
+    def repl(match: re.Match) -> str:
+        nonlocal invalid
+        nums = [int(x) for x in re.split(r"\s*,\s*", match.group(1))]
+        good = [n for n in nums if 1 <= n <= n_passages]
+        valid.update(good)
+        if len(good) == len(nums):
+            return match.group(0)
+        invalid = True
+        return "[" + ", ".join(map(str, good)) + "]" if good else ""
+
+    return CITE_RE.sub(repl, answer), sorted(valid), invalid
 
 
 def _parse(raw: str) -> dict:
@@ -300,7 +398,7 @@ def _parse(raw: str) -> dict:
                 return json.loads(match.group())
             except json.JSONDecodeError:
                 pass
-    return {"answer": raw, "confidence": 40, "used_sources": [], "limitations": ""}
+    return {"answer": raw, "confidence": 40}
 
 
 def ask_llm(
@@ -309,9 +407,11 @@ def ask_llm(
     question: str,
     hits: list[Hit],
     history: list[dict] | None = None,
+    style: str = "Standard",
 ) -> dict:
     client = Groq(api_key=api_key)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    system = f"{SYSTEM_PROMPT}\n\n{STYLE_HINTS.get(style, '')}".strip()
+    messages = [{"role": "system", "content": system}]
     for turn in (history or [])[-4:]:
         messages.append({"role": turn["role"], "content": turn["content"]})
     messages.append(
@@ -324,20 +424,37 @@ def ask_llm(
         model=model,
         messages=messages,
         temperature=0.1,
-        max_tokens=1200,
+        max_tokens=1400,
         response_format={"type": "json_object"},
     )
     data = _parse(response.choices[0].message.content or "")
+
     try:
         llm_conf = max(0, min(100, int(data.get("confidence", 40)))) / 100
     except (TypeError, ValueError):
         llm_conf = 0.4
-    used = [n for n in data.get("used_sources", []) if isinstance(n, int)]
+
+    answer, cited, had_invalid = extract_citations(str(data.get("answer", "")).strip(), len(hits))
+    notes = [str(data.get("limitations", "") or "").strip()]
+    if not cited:
+        llm_conf *= 0.6
+        notes.append("The answer cites no source passages, so treat it with caution.")
+    if had_invalid:
+        llm_conf *= 0.85
+        notes.append("Some citations pointed to passages that were not provided and were removed.")
+
+    follow_ups = [
+        q.strip()[:140]
+        for q in (data.get("follow_ups") or [])
+        if isinstance(q, str) and q.strip()
+    ][:3]
+
     return {
-        "answer": str(data.get("answer", "")).strip(),
+        "answer": answer,
         "llm_confidence": llm_conf,
-        "used_sources": used,
-        "limitations": str(data.get("limitations", "") or "").strip(),
+        "used_sources": cited,
+        "limitations": " ".join(n for n in notes if n),
+        "follow_ups": follow_ups,
     }
 
 
@@ -352,6 +469,37 @@ def confidence_label(score: float) -> tuple[str, str]:
     if score >= 0.5:
         return "Moderate", "mid"
     return "Low", "low"
+
+
+# ===== export =====
+
+from datetime import datetime
+
+
+
+def conversation_to_markdown(messages: list[dict], title: str = "ClinicalLens conversation") -> str:
+    lines = [f"# {title}", "", f"_Exported {datetime.now():%Y-%m-%d %H:%M}_", ""]
+    for m in messages:
+        if m["role"] == "user":
+            lines += [f"## Q: {m['content']}", ""]
+            continue
+        lines += [m["content"], ""]
+        if m.get("hits") is None:
+            continue
+        if m.get("confidence", 0) > 0:
+            label, _ = confidence_label(m["confidence"])
+            lines += [f"**Confidence:** {label} ({round(m['confidence'] * 100)}%)", ""]
+        if m.get("limitations"):
+            lines += [f"_Note: {m['limitations']}_", ""]
+        if m["hits"]:
+            lines.append("**Sources**")
+            for i, h in enumerate(m["hits"], start=1):
+                page = f", p.{h['page']}" if h.get("page") else ""
+                cited = " (cited)" if i in m.get("used_sources", []) else ""
+                lines.append(f"- [{i}] {h['source']}{page}{cited}")
+            lines.append("")
+    lines += ["---", "> Clinical decision support only. Verify against the original sources.", ""]
+    return "\n".join(lines)
 
 
 # ===== memory =====
@@ -459,6 +607,7 @@ def delete_library_file(profile: str, name: str) -> None:
 
 import hashlib
 import html
+import re
 import sys
 from pathlib import Path
 
@@ -504,6 +653,7 @@ st.markdown(
 .src-head {display:flex; justify-content:space-between; font-size:.84rem; font-weight:600; color:#0B3C5D;}
 .src-meta {font-weight:500; color:#5B7285;}
 .src-text {font-size:.86rem; color:#3B5266; margin-top:6px; line-height:1.5;}
+.src-text mark {background:#FFF1B8; color:inherit; padding:0 2px; border-radius:3px;}
 .tag {background:#DDF5EE; color:#0A7A5F; font-size:.68rem; padding:2px 8px; border-radius:999px; margin-left:8px;}
 .disclaimer {background:#FFF8E6; border:1px solid #F3DFA2; color:#7A5A00; border-radius:12px;
   padding:10px 14px; font-size:.82rem; margin-top:22px;}
@@ -562,6 +712,7 @@ with st.sidebar:
         api_key = st.text_input("Groq API key", type="password", help="Get one at console.groq.com")
 
     model = st.selectbox("Model", MODELS, index=0)
+    style = st.selectbox("Answer style", ANSWER_STYLES, index=1)
     top_k = st.slider("Passages to retrieve", 2, 8, DEFAULT_TOP_K)
 
     st.divider()
@@ -601,6 +752,8 @@ with st.sidebar:
                 row[0].caption(name)
                 row[1].button("🗑", key=f"rm_{name}", on_click=remove_document, args=(name,))
 
+    filter_box = st.container()  # filled once the index is built
+
     st.divider()
     st.markdown("#### 💬 Conversations")
     st.button("➕ New chat", use_container_width=True, on_click=new_chat)
@@ -612,6 +765,7 @@ with st.sidebar:
             args=(chat["id"],), use_container_width=True,
         )
         row[1].button("🗑", key=f"del_{chat['id']}", on_click=remove_chat, args=(chat["id"],))
+    export_box = st.container()  # filled at the end of the run
 
 docs: list[tuple[str, bytes]] = sample_docs() if use_sample else []
 if remember_docs:
@@ -622,19 +776,27 @@ else:
 signature = hashlib.sha1(b"".join(n.encode() + d for n, d in docs)).hexdigest()
 retriever = build_index(signature, docs)
 
+all_sources = sorted({c.source for c in retriever.chunks})
+with filter_box:
+    chosen_sources = st.multiselect(
+        "Search in", all_sources, default=all_sources,
+        help="Limit answers to specific documents. Leave all selected to search everything.",
+    )
+active_sources = chosen_sources or all_sources
+
 # ---------------------------------------------------------------- header
 st.markdown(
     '<div class="hero"><h1>🩺 ClinicalLens</h1>'
     "<p>Evidence-based answers from clinical guidelines, research papers and treatment "
     "protocols, with citations and confidence scores.</p>"
     '<span class="pill">📚 Cited sources</span><span class="pill">🎯 Confidence scores</span>'
-    '<span class="pill">⚡ Powered by Groq</span></div>',
+    '<span class="pill">🔎 Hybrid search</span><span class="pill">⚡ Powered by Groq</span></div>',
     unsafe_allow_html=True,
 )
 
 c1, c2, c3 = st.columns(3)
 for col, number, label in [
-    (c1, len({c.source for c in retriever.chunks}), "Documents"),
+    (c1, len(all_sources), "Documents"),
     (c2, len(retriever.chunks), "Indexed passages"),
     (c3, st.session_state["answered"], "Questions answered"),
 ]:
@@ -647,6 +809,14 @@ st.write("")
 
 
 # ---------------------------------------------------------------- rendering
+def highlight(text: str, terms: list[str]) -> str:
+    safe = html.escape(text)
+    if not terms:
+        return safe
+    pattern = re.compile(r"\b(" + "|".join(re.escape(t) for t in terms) + r")\w*", re.I)
+    return pattern.sub(r"<mark>\g<0></mark>", safe)
+
+
 def confidence_html(msg: dict) -> str:
     score = msg["confidence"]
     label, cls = confidence_label(score)
@@ -661,11 +831,12 @@ def confidence_html(msg: dict) -> str:
 
 
 def sources_html(msg: dict) -> str:
+    terms = msg.get("terms", [])
     out = []
     for i, hit in enumerate(msg["hits"], start=1):
         cited = i in msg["used_sources"]
         page = f" · p.{hit['page']}" if hit["page"] else ""
-        snippet = html.escape(hit["text"][:380]) + ("…" if len(hit["text"]) > 380 else "")
+        snippet = highlight(hit["text"][:380], terms) + ("…" if len(hit["text"]) > 380 else "")
         tag = '<span class="tag">cited</span>' if cited else ""
         out.append(
             f'<div class="src{" cited" if cited else ""}"><div class="src-head">'
@@ -676,7 +847,7 @@ def sources_html(msg: dict) -> str:
     return "".join(out)
 
 
-def render(msg: dict) -> None:
+def render(msg: dict, idx: int = -1, show_followups: bool = False) -> None:
     with st.chat_message(msg["role"], avatar="🧑‍⚕️" if msg["role"] == "user" else "🩺"):
         st.markdown(msg["content"])
         if msg["role"] == "assistant" and msg.get("hits") is not None:
@@ -687,82 +858,103 @@ def render(msg: dict) -> None:
             if msg["hits"]:
                 with st.expander(f"📚 Sources ({len(msg['hits'])})"):
                     st.markdown(sources_html(msg), unsafe_allow_html=True)
+            if show_followups and msg.get("follow_ups"):
+                st.caption("Suggested follow-ups")
+                for j, q in enumerate(msg["follow_ups"]):
+                    st.button(
+                        q, key=f"fu_{st.session_state['chat_id']}_{idx}_{j}",
+                        on_click=queue_question, args=(q,),
+                    )
 
 
-# ---------------------------------------------------------------- empty state
+# ---------------------------------------------------------------- history
+prompt = st.chat_input("Ask a clinical question…") or st.session_state.pop("pending", None)
+
 if not retriever.chunks:
     st.info("Add documents in the sidebar (PDF, TXT or MD) or enable the sample knowledge base.")
 
-if not st.session_state["messages"]:
+if not st.session_state["messages"] and not prompt:
     st.markdown("**Try a question**")
     cols = st.columns(2)
     for i, q in enumerate(EXAMPLE_QUESTIONS):
         cols[i % 2].button(q, key=f"ex{i}", on_click=queue_question, args=(q,), use_container_width=True)
 
-for m in st.session_state["messages"]:
-    render(m)
+last = len(st.session_state["messages"]) - 1
+for i, m in enumerate(st.session_state["messages"]):
+    render(m, i, show_followups=(i == last and not prompt))
 
 # ---------------------------------------------------------------- chat
-prompt = st.chat_input("Ask a clinical question…") or st.session_state.pop("pending", None)
-
 if prompt:
-    user_msg = {"role": "user", "content": prompt}
-    st.session_state["messages"].append(user_msg)
-    render(user_msg)
-
-    if not api_key:
+    pii = detect_pii(prompt)
+    if pii:
+        st.warning(
+            f"Your question seems to contain personal identifiers ({', '.join(pii)}). "
+            "Please remove them and ask again. ClinicalLens is not designed to handle "
+            "patient-identifiable information."
+        )
+    elif not api_key:
         st.warning("Enter your Groq API key in the sidebar (or add it to Streamlit secrets).")
-        st.stop()
-
-    # Short follow-ups borrow context from the previous user question.
-    query = prompt
-    prior = [m["content"] for m in st.session_state["messages"][:-1] if m["role"] == "user"]
-    if prior and len(prompt.split()) < 6:
-        query = f"{prior[-1]} {prompt}"
-
-    with st.spinner("Searching the knowledge base…"):
-        hits = retriever.search(query, k=top_k)
-
-    if not hits:
-        reply = {
-            "role": "assistant",
-            "content": "I couldn't find relevant passages in the loaded documents for this question.",
-            "hits": [], "used_sources": [], "confidence": 0.0,
-            "retrieval": 0.0, "llm": 0.0, "limitations": "",
-        }
     else:
-        history = [
-            {"role": m["role"], "content": m["content"]}
-            for m in st.session_state["messages"][:-1]
-        ]
-        try:
-            with st.spinner("Synthesizing answer…"):
-                result = ask_llm(api_key, model, prompt, hits, history)
-            retr = retrieval_confidence(hits)
-            reply = {
-                "role": "assistant",
-                "content": result["answer"] or "No answer was generated.",
-                "hits": [
-                    {"source": h.chunk.source, "page": h.chunk.page, "text": h.chunk.text, "score": h.score}
-                    for h in hits
-                ],
-                "used_sources": result["used_sources"],
-                "confidence": combine_confidence(retr, result["llm_confidence"]),
-                "retrieval": retr,
-                "llm": result["llm_confidence"],
-                "limitations": result["limitations"],
-            }
-        except Exception as exc:  # network / auth / rate limit
-            reply = {
-                "role": "assistant", "content": f"⚠️ The language model request failed: `{exc}`",
-                "hits": None,
-            }
+        user_msg = {"role": "user", "content": prompt}
+        st.session_state["messages"].append(user_msg)
+        render(user_msg)
 
-    st.session_state["messages"].append(reply)
-    st.session_state["answered"] += 1
-    if save_chats:
-        save_chat(profile, st.session_state["chat_id"], st.session_state["messages"])
-    render(reply)
+        # Short follow-ups borrow context from the previous user question.
+        query = prompt
+        prior = [m["content"] for m in st.session_state["messages"][:-1] if m["role"] == "user"]
+        if prior and len(prompt.split()) < 6:
+            query = f"{prior[-1]} {prompt}"
+
+        with st.spinner("Searching the knowledge base…"):
+            hits = retriever.search(query, k=top_k, sources=active_sources)
+
+        retr = retrieval_confidence(hits)
+        hit_dicts = [
+            {"source": h.chunk.source, "page": h.chunk.page, "text": h.chunk.text, "score": h.score}
+            for h in hits
+        ]
+        base = {"role": "assistant", "terms": query_terms(query), "follow_ups": [], "limitations": ""}
+
+        if not hits:
+            reply = {
+                **base, "hits": [], "used_sources": [], "confidence": 0.0, "retrieval": 0.0, "llm": 0.0,
+                "content": "I couldn't find relevant passages in the selected documents for this question.",
+            }
+        elif retr < MIN_EVIDENCE:
+            reply = {
+                **base, "hits": hit_dicts, "used_sources": [], "confidence": round(retr, 3),
+                "retrieval": retr, "llm": 0.0,
+                "content": "The loaded documents don't contain strong enough evidence to answer this "
+                "reliably. The closest passages are shown below. Try rephrasing, or upload a source "
+                "that covers this topic.",
+            }
+        else:
+            history = [
+                {"role": m["role"], "content": m["content"]}
+                for m in st.session_state["messages"][:-1]
+            ]
+            try:
+                with st.spinner("Synthesizing answer…"):
+                    result = ask_llm(api_key, model, prompt, hits, history, style)
+                reply = {
+                    **base, "hits": hit_dicts,
+                    "content": result["answer"] or "No answer was generated.",
+                    "used_sources": result["used_sources"],
+                    "confidence": combine_confidence(retr, result["llm_confidence"]),
+                    "retrieval": retr, "llm": result["llm_confidence"],
+                    "limitations": result["limitations"], "follow_ups": result["follow_ups"],
+                }
+            except Exception as exc:  # network / auth / rate limit
+                reply = {
+                    "role": "assistant", "hits": None,
+                    "content": f"⚠️ The language model request failed: `{exc}`",
+                }
+
+        st.session_state["messages"].append(reply)
+        st.session_state["answered"] += 1
+        if save_chats:
+            save_chat(profile, st.session_state["chat_id"], st.session_state["messages"])
+        render(reply, len(st.session_state["messages"]) - 1, show_followups=True)
 
 st.markdown(
     '<div class="disclaimer"><b>Clinical decision support only.</b> Answers are generated from the '
@@ -770,3 +962,13 @@ st.markdown(
     "and apply professional judgment. Not a substitute for clinical care.</div>",
     unsafe_allow_html=True,
 )
+
+if st.session_state["messages"]:
+    with export_box:
+        st.download_button(
+            "⬇️ Export conversation (.md)",
+            data=conversation_to_markdown(st.session_state["messages"]),
+            file_name="clinicallens-conversation.md",
+            mime="text/markdown",
+            use_container_width=True,
+        )
