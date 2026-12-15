@@ -770,4 +770,3 @@ st.markdown(
     "and apply professional judgment. Not a substitute for clinical care.</div>",
     unsafe_allow_html=True,
 )
-)
