@@ -1,4 +1,4 @@
-"""ClinicalLens v2 -- medical RAG assistant (Streamlit + Groq). Single-file edition."""
+"""ClinicalLens v4 -- medical RAG assistant (Streamlit + Groq). Single-file edition."""
 from __future__ import annotations
 
 
@@ -16,13 +16,17 @@ APP_NAME = "ClinicalLens"
 # Groq model ids change over time -- check https://console.groq.com/docs/models
 MODELS = [
     "openai/gpt-oss-120b",
+   
 ]
 DEFAULT_MODEL = MODELS[0]
+FAST_MODEL = "llama-3.1-8b-instant"  # used for query rewriting and relevance grading
 
 CHUNK_SIZE = 900      # characters per chunk
 CHUNK_OVERLAP = 150   # characters shared between neighbouring chunks
 DEFAULT_TOP_K = 5
 ANSWER_STYLES = ["Concise", "Standard", "Detailed"]
+ANSWER_LANGUAGES = ["Same as question", "English", "Urdu"]
+DEFAULT_MAX_QUESTIONS = 60  # per browser session; override with MAX_QUESTIONS_PER_SESSION
 MIN_EVIDENCE = 0.12   # below this retrieval strength the LLM is not called
 
 EXAMPLE_QUESTIONS = [
@@ -31,6 +35,22 @@ EXAMPLE_QUESTIONS = [
     "How is sepsis managed in the first hour?",
     "How is CURB-65 used to decide where to treat pneumonia?",
 ]
+
+
+def get_secret(name: str, default: str = "") -> str:
+    """Read a value from Streamlit secrets, falling back to environment variables."""
+    try:
+        value = st.secrets.get(name, "")
+    except Exception:
+        value = ""
+    return str(value or os.getenv(name, "") or default)
+
+
+def max_questions() -> int:
+    try:
+        return max(1, int(get_secret("MAX_QUESTIONS_PER_SESSION", str(DEFAULT_MAX_QUESTIONS))))
+    except ValueError:
+        return DEFAULT_MAX_QUESTIONS
 
 
 def get_api_key() -> str:
@@ -255,8 +275,14 @@ class Retriever:
         return scores
 
     def search(
-        self, query: str, k: int = 5, min_score: float = 0.03, sources: list[str] | None = None
+        self,
+        query: str,
+        k: int = 5,
+        min_score: float = 0.03,
+        sources: list[str] | None = None,
+        mode: str = "hybrid",
     ) -> list[Hit]:
+        """mode: "hybrid" (default), "tfidf" or "bm25" (the last two are for evaluation)."""
         if self._matrix is None or not query.strip():
             return []
         cos = cosine_similarity(self._tfidf.transform([query]), self._matrix).ravel()
@@ -268,6 +294,15 @@ class Retriever:
             allowed = np.array([c.source in wanted for c in self.chunks])
         if not allowed.any():
             return []
+        if mode == "tfidf":
+            cand = np.where(allowed & (cos >= min_score))[0]
+            best = [int(i) for i in cand[np.argsort(-cos[cand], kind="stable")][:k]]
+            return [Hit(self.chunks[i], float(cos[i])) for i in best]
+        if mode == "bm25":
+            cand = np.where(allowed & (bm > 0))[0]
+            best = [int(i) for i in cand[np.argsort(-bm[cand], kind="stable")][:k]]
+            return [Hit(self.chunks[i], float(cos[i])) for i in best]
+
         bm_max = bm[allowed].max()
         bm_cut = 0.6 * bm_max if bm_max > 0 else np.inf
 
@@ -359,6 +394,14 @@ STYLE_HINTS = {
     "Detailed": "Style: give a thorough answer with short headings and bullet points.",
 }
 
+LANGUAGE_HINTS = {
+    "Same as question": "Language: reply in the same language as the question. Keep drug names, "
+    "numbers, units and abbreviations in English.",
+    "English": "Language: reply in English.",
+    "Urdu": "Language: reply in Urdu using Urdu script. Keep drug names, numbers, units and "
+    "abbreviations in English.",
+}
+
 CITE_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 
 
@@ -408,9 +451,10 @@ def ask_llm(
     hits: list[Hit],
     history: list[dict] | None = None,
     style: str = "Standard",
+    language: str = "Same as question",
 ) -> dict:
     client = Groq(api_key=api_key)
-    system = f"{SYSTEM_PROMPT}\n\n{STYLE_HINTS.get(style, '')}".strip()
+    system = f"{SYSTEM_PROMPT}\n\n{STYLE_HINTS.get(style, '')}\n{LANGUAGE_HINTS.get(language, '')}".strip()
     messages = [{"role": "system", "content": system}]
     for turn in (history or [])[-4:]:
         messages.append({"role": turn["role"], "content": turn["content"]})
@@ -458,6 +502,52 @@ def ask_llm(
     }
 
 
+def _json_chat(client: Groq, model: str, system: str, user: str, max_tokens: int = 250) -> dict:
+    response = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+        temperature=0,
+        max_tokens=max_tokens,
+        response_format={"type": "json_object"},
+    )
+    return _parse(response.choices[0].message.content or "")
+
+
+REWRITE_PROMPT = """Rewrite the user's question as a compact search query for a corpus of clinical \
+guidelines. Convert lay wording to clinical terminology and add common synonyms and \
+abbreviations (for example "high blood pressure" -> hypertension, "sugar" -> glucose HbA1c). \
+If the question is not in English, translate it to English first. Keep it under 25 words. Respond with JSON: {"query": "..."}"""
+
+GRADE_PROMPT = """You grade search results for a clinical question. For each numbered passage give an \
+integer relevance: 3 = directly answers the question, 2 = partly relevant, 1 = only loosely \
+related, 0 = irrelevant. Respond with JSON: {"scores": [<one integer per passage, in order>]}"""
+
+
+def rewrite_query(api_key: str, model: str, question: str) -> str:
+    """Expand a question into clinical terms; falls back to the original on any error."""
+    try:
+        data = _json_chat(Groq(api_key=api_key), model, REWRITE_PROMPT, question)
+        rewritten = str(data.get("query", "")).strip()
+        return rewritten[:300] if rewritten else question
+    except Exception:
+        return question
+
+
+def grade_passages(api_key: str, model: str, question: str, hits: list[Hit]) -> list[int]:
+    """Relevance 0-3 per passage; falls back to 2 (keep) for all on any error."""
+    try:
+        listing = "\n\n".join(f"[{i}] {h.chunk.text[:350]}" for i, h in enumerate(hits, start=1))
+        data = _json_chat(
+            Groq(api_key=api_key), model, GRADE_PROMPT, f"Question: {question}\n\nPassages:\n{listing}"
+        )
+        scores = [max(0, min(3, int(x))) for x in data.get("scores", [])]
+        if len(scores) == len(hits):
+            return scores
+    except Exception:
+        pass
+    return [2] * len(hits)
+
+
 def combine_confidence(retrieval: float, llm: float) -> float:
     """Blend retrieval strength (40%) with the model's self-assessment (60%)."""
     return round(0.4 * retrieval + 0.6 * llm, 3)
@@ -469,6 +559,188 @@ def confidence_label(score: float) -> tuple[str, str]:
     if score >= 0.5:
         return "Moderate", "mid"
     return "Low", "low"
+
+
+# ===== pipeline =====
+
+from dataclasses import dataclass, field
+
+
+
+def mostly_non_latin(text: str) -> bool:
+    """True when most letters are outside the Latin alphabet (e.g. Urdu, Arabic script)."""
+    letters = [c for c in text if c.isalpha()]
+    return bool(letters) and sum(ord(c) > 0x024F for c in letters) / len(letters) > 0.3
+
+
+@dataclass
+class Retrieval:
+    hits: list[Hit]                     # passages judged relevant
+    confidence: float                   # 0-1 evidence strength
+    rewritten: str | None = None        # query actually searched (smart mode)
+    closest: list[Hit] = field(default_factory=list)  # shown when nothing was relevant
+
+
+def retrieve(
+    retriever: Retriever,
+    api_key: str,
+    fast_model: str,
+    question: str,
+    k: int,
+    sources: list[str] | None,
+    smart: bool,
+) -> Retrieval:
+    translate = mostly_non_latin(question)
+    if not (smart or translate):
+        hits = retriever.search(question, k=k, sources=sources)
+        return Retrieval(hits, retrieval_confidence(hits))
+
+    rewritten = rewrite_query(api_key, fast_model, question)
+    merged = rewritten if translate else (question if rewritten == question else f"{question} {rewritten}")
+    candidates = retriever.search(merged, k=k + 3, sources=sources)
+    if not candidates:
+        return Retrieval([], 0.0, rewritten)
+
+    grades = grade_passages(api_key, fast_model, rewritten if translate else question, candidates)
+    kept = [(h, g) for h, g in zip(candidates, grades) if g >= 2][:k]
+    if not kept:
+        return Retrieval([], 0.0, rewritten, closest=candidates[:3])
+
+    hits = [h for h, _ in kept]
+    relevance = sum(g for _, g in kept) / (3 * len(kept))
+    return Retrieval(hits, 0.5 * retrieval_confidence(hits) + 0.5 * relevance, rewritten)
+
+
+# ===== compare =====
+
+from groq import Groq
+
+
+COMPARE_PROMPT = """You compare two clinical documents using ONLY the labelled passages provided.
+Passages from document A are labelled [A1], [A2], ... and from document B [B1], [B2], ...
+Never use outside knowledge. Cite passage labels inside the text.
+
+Respond with a single JSON object:
+{
+  "summary": "2-3 sentences on how the documents relate on this question",
+  "agreements": ["points both documents support, with citations"],
+  "differences": [{"topic": "short topic", "a": "what document A says [A1]", "b": "what document B says [B1]"}],
+  "gaps": "one sentence on anything one document does not cover, or an empty string"
+}
+If a document has nothing relevant, say so in its cells. Use at most 6 differences."""
+
+
+def _context(label: str, name: str, hits) -> str:
+    if not hits:
+        return f"Document {label} ({name}): no relevant passages found."
+    blocks = [f"[{label}{i}] {h.chunk.text}" for i, h in enumerate(hits, start=1)]
+    return f"Document {label} ({name}):\n" + "\n\n".join(blocks)
+
+
+def compare_documents(
+    retriever: Retriever,
+    api_key: str,
+    fast_model: str,
+    model: str,
+    question: str,
+    doc_a: str,
+    doc_b: str,
+    k: int = 3,
+) -> dict:
+    rewritten = rewrite_query(api_key, fast_model, question)
+    query = question if rewritten == question else f"{question} {rewritten}"
+    hits_a = retriever.search(query, k=k, sources=[doc_a])
+    hits_b = retriever.search(query, k=k, sources=[doc_b])
+    result = {
+        "summary": "", "agreements": [], "differences": [], "gaps": "",
+        "hits_a": hits_a, "hits_b": hits_b,
+        "query": rewritten if rewritten != question else "",
+    }
+    if not hits_a and not hits_b:
+        result["summary"] = "Neither document has passages relevant to this question."
+        return result
+
+    user = (
+        f"Question: {question}\n\n{_context('A', doc_a, hits_a)}\n\n{_context('B', doc_b, hits_b)}"
+    )
+    response = Groq(api_key=api_key).chat.completions.create(
+        model=model,
+        messages=[{"role": "system", "content": COMPARE_PROMPT}, {"role": "user", "content": user}],
+        temperature=0.1,
+        max_tokens=1500,
+        response_format={"type": "json_object"},
+    )
+    data = _parse(response.choices[0].message.content or "")
+    result["summary"] = str(data.get("summary") or data.get("answer") or "").strip()
+    result["agreements"] = [str(x) for x in (data.get("agreements") or []) if str(x).strip()][:8]
+    result["differences"] = [
+        {"topic": str(d.get("topic", "")), "a": str(d.get("a", "")), "b": str(d.get("b", ""))}
+        for d in (data.get("differences") or [])
+        if isinstance(d, dict)
+    ][:6]
+    result["gaps"] = str(data.get("gaps") or "").strip()
+    return result
+
+
+# ===== evaluate =====
+
+MODES = {"tfidf": "TF-IDF only", "bm25": "BM25 only", "hybrid": "Hybrid (TF-IDF + BM25)"}
+
+DEFAULT_QUESTIONS = [
+    ("What blood pressure level counts as a hypertensive emergency?", "hypertension.md"),
+    ("Which drugs should not be combined for high blood pressure?", "hypertension.md"),
+    ("Which BP medicines are unsafe during pregnancy?", "hypertension.md"),
+    ("What diet and exercise help lower blood pressure?", "hypertension.md"),
+    ("What HbA1c value confirms diabetes?", "type2-diabetes.md"),
+    ("At what kidney function is metformin not allowed?", "type2-diabetes.md"),
+    ("How should low blood sugar be treated in a conscious patient?", "type2-diabetes.md"),
+    ("Which diabetes drugs protect the heart and kidneys?", "type2-diabetes.md"),
+    ("How often are diabetic eye and foot exams needed?", "type2-diabetes.md"),
+    ("What does qSOFA measure?", "sepsis.md"),
+    ("Which vasopressor is first choice in septic shock?", "sepsis.md"),
+    ("How much IV fluid is given for sepsis with low blood pressure?", "sepsis.md"),
+    ("When should blood cultures be taken relative to antibiotics?", "sepsis.md"),
+    ("What score decides if pneumonia needs hospital admission?", "community-acquired-pneumonia.md"),
+    ("How many days of antibiotics for pneumonia?", "community-acquired-pneumonia.md"),
+    ("Which antibiotics suit a healthy adult with a chest infection?", "community-acquired-pneumonia.md"),
+    ("What if a pneumonia patient is not improving after two days?", "community-acquired-pneumonia.md"),
+]
+
+
+def parse_questions(text: str) -> list[dict]:
+    """Parse lines of the form ``question | document-name``."""
+    rows = []
+    for line in text.splitlines():
+        if "|" in line:
+            question, source = line.rsplit("|", 1)
+            if question.strip() and source.strip():
+                rows.append({"question": question.strip(), "source": source.strip()})
+    return rows
+
+
+def evaluate(retriever: Retriever, questions: list[dict], k: int = 3) -> tuple[list[dict], list[dict]]:
+    """Return (summary per method, per-question rank of the expected document)."""
+    per_question, ranks = [], {m: [] for m in MODES}
+    for q in questions:
+        row = {"Question": q["question"], "Expected": q["source"]}
+        for mode, label in MODES.items():
+            hits = retriever.search(q["question"], k=10, mode=mode)
+            rank = next((i for i, h in enumerate(hits, 1) if h.chunk.source == q["source"]), None)
+            ranks[mode].append(rank)
+            row[label] = rank if rank else "-"
+        per_question.append(row)
+
+    n = max(len(questions), 1)
+    summary = []
+    for mode, label in MODES.items():
+        r = ranks[mode]
+        summary.append({
+            "Method": label,
+            "Hit@1": sum(1 for x in r if x == 1) / n,
+            f"Hit@{k}": sum(1 for x in r if x and x <= k) / n,
+            "MRR": sum(1 / x for x in r if x) / n,
+        })
+    return summary, per_question
 
 
 # ===== export =====
@@ -500,6 +772,80 @@ def conversation_to_markdown(messages: list[dict], title: str = "ClinicalLens co
             lines.append("")
     lines += ["---", "> Clinical decision support only. Verify against the original sources.", ""]
     return "\n".join(lines)
+
+
+# ===== pdf export =====
+
+import re
+from datetime import datetime
+
+from fpdf import FPDF
+
+
+_REPLACEMENTS = {
+    "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-",
+    "\u2022": "-", "\u2026": "...", "\u2265": ">=", "\u2264": "<=", "\u2192": "->", "\u00b5": "u",
+    "\u2248": "~", "\u00d7": "x",
+}
+
+
+def _t(text: str) -> str:
+    """Make text safe for the built-in Latin-1 PDF fonts and strip Markdown marks."""
+    for old, new in _REPLACEMENTS.items():
+        text = text.replace(old, new)
+    text = re.sub(r"[*_`]{1,3}", "", text)
+    text = re.sub(r"^#{1,6}\s*", "", text, flags=re.M)
+    return text.encode("latin-1", "replace").decode("latin-1")
+
+
+_SKIPPED = "(Text in a non-Latin script is omitted in the PDF. Use the Markdown export for the full text.)"
+
+
+def _safe(text: str) -> str:
+    cleaned = text
+    for old, new in _REPLACEMENTS.items():
+        cleaned = cleaned.replace(old, new)
+    if any(c.isalpha() and ord(c) > 255 for c in cleaned):
+        return _SKIPPED
+    return text
+
+
+def conversation_to_pdf(messages: list[dict], title: str = "ClinicalLens report") -> bytes:
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+
+    def line(text: str, size: int = 10, style: str = "", color=(30, 42, 61), gap: float = 5.5) -> None:
+        pdf.set_font("Helvetica", style, size)
+        pdf.set_text_color(*color)
+        pdf.multi_cell(0, gap, _t(text), new_x="LMARGIN", new_y="NEXT")
+
+    line(title, 18, "B", (11, 60, 93), 9)
+    line(f"Exported {datetime.now():%Y-%m-%d %H:%M}", 9, "", (91, 114, 133))
+    pdf.ln(3)
+
+    for m in messages:
+        if m["role"] == "user":
+            pdf.ln(2)
+            line(f"Q: {_safe(m['content'])}", 11, "B", (11, 60, 93), 6)
+            continue
+        line(_safe(m["content"]), 10)
+        if m.get("hits") is None:
+            continue
+        if m.get("confidence", 0) > 0:
+            label, _ = confidence_label(m["confidence"])
+            line(f"Confidence: {label} ({round(m['confidence'] * 100)}%)", 9, "B", (10, 122, 95))
+        if m.get("limitations"):
+            line(f"Note: {m['limitations']}", 9, "I", (122, 90, 0))
+        for i, h in enumerate(m["hits"], start=1):
+            page = f", p.{h['page']}" if h.get("page") else ""
+            cited = " (cited)" if i in m.get("used_sources", []) else ""
+            line(f"[{i}] {h['source']}{page}{cited}", 8, "", (91, 114, 133), 4.5)
+        pdf.ln(2)
+
+    pdf.ln(4)
+    line("Clinical decision support only. Verify against the original sources.", 8, "I", (122, 90, 0))
+    return bytes(pdf.output())
 
 
 # ===== memory =====
@@ -606,6 +952,7 @@ def delete_library_file(profile: str, name: str) -> None:
 
 
 import hashlib
+import hmac
 import html
 import re
 import sys
@@ -658,6 +1005,8 @@ st.markdown(
 .disclaimer {background:#FFF8E6; border:1px solid #F3DFA2; color:#7A5A00; border-radius:12px;
   padding:10px 14px; font-size:.82rem; margin-top:22px;}
 section[data-testid="stSidebar"] {border-right: 1px solid #E3ECF2;}
+[data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] p,
+[data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] li {unicode-bidi: plaintext; text-align: start;}
 </style>
 """,
     unsafe_allow_html=True,
@@ -668,6 +1017,31 @@ st.session_state.setdefault("messages", [])
 st.session_state.setdefault("answered", 0)
 st.session_state.setdefault("chat_id", new_chat_id())
 st.session_state.setdefault("uploader_key", 0)
+st.session_state.setdefault("asked_total", 0)
+
+
+def check_access() -> None:
+    """Optional access-code gate: set APP_PASSWORD in secrets to protect your API quota."""
+    expected = get_secret("APP_PASSWORD")
+    if not expected or st.session_state.get("authed"):
+        return
+    st.markdown(
+        '<div class="hero"><h1>🩺 ClinicalLens</h1><p>Enter the access code to continue.</p></div>',
+        unsafe_allow_html=True,
+    )
+    with st.form("access_gate"):
+        code = st.text_input("Access code", type="password")
+        submitted = st.form_submit_button("Enter")
+    if submitted:
+        if hmac.compare_digest(code.encode(), expected.encode()):
+            st.session_state["authed"] = True
+            st.rerun()
+        st.error("Incorrect access code.")
+    st.stop()
+
+
+check_access()
+MAX_QUESTIONS = max_questions()
 
 
 def queue_question(text: str) -> None:
@@ -706,6 +1080,9 @@ def build_index(signature: str, _docs: list[tuple[str, bytes]]) -> Retriever:
 with st.sidebar:
     st.markdown("### 🩺 ClinicalLens")
     st.caption("Evidence-based answers with citations and confidence scores.")
+    view = st.radio(
+        "View", ["💬 Chat", "⚖️ Compare", "📊 Evaluation"], horizontal=True, label_visibility="collapsed"
+    )
 
     api_key = get_api_key()
     if not api_key:
@@ -713,7 +1090,13 @@ with st.sidebar:
 
     model = st.selectbox("Model", MODELS, index=0)
     style = st.selectbox("Answer style", ANSWER_STYLES, index=1)
+    language = st.selectbox("Answer language", ANSWER_LANGUAGES, index=0)
     top_k = st.slider("Passages to retrieve", 2, 8, DEFAULT_TOP_K)
+    smart = st.toggle(
+        "Smart retrieval", value=True,
+        help="Rewrites your question into clinical terms and filters out irrelevant passages with "
+        "the fast model (adds 1-2 quick API calls).",
+    )
 
     st.divider()
     profile = safe_name(
@@ -756,13 +1139,13 @@ with st.sidebar:
 
     st.divider()
     st.markdown("#### 💬 Conversations")
-    st.button("➕ New chat", use_container_width=True, on_click=new_chat)
+    st.button("➕ New chat", width="stretch", on_click=new_chat)
     for chat in list_chats(profile)[:12]:
         row = st.columns([5, 1])
         mark = "● " if chat["id"] == st.session_state["chat_id"] else ""
         row[0].button(
             mark + chat["title"], key=f"open_{chat['id']}", on_click=open_chat,
-            args=(chat["id"],), use_container_width=True,
+            args=(chat["id"],), width="stretch",
         )
         row[1].button("🗑", key=f"del_{chat['id']}", on_click=remove_chat, args=(chat["id"],))
     export_box = st.container()  # filled at the end of the run
@@ -790,7 +1173,7 @@ st.markdown(
     "<p>Evidence-based answers from clinical guidelines, research papers and treatment "
     "protocols, with citations and confidence scores.</p>"
     '<span class="pill">📚 Cited sources</span><span class="pill">🎯 Confidence scores</span>'
-    '<span class="pill">🔎 Hybrid search</span><span class="pill">⚡ Powered by Groq</span></div>',
+    '<span class="pill">🔎 Hybrid + smart search</span><span class="pill">🌐 English &amp; اردو</span><span class="pill">⚡ Powered by Groq</span></div>',
     unsafe_allow_html=True,
 )
 
@@ -830,7 +1213,7 @@ def confidence_html(msg: dict) -> str:
     )
 
 
-def sources_html(msg: dict) -> str:
+def sources_html(msg: dict, prefix: str = "") -> str:
     terms = msg.get("terms", [])
     out = []
     for i, hit in enumerate(msg["hits"], start=1):
@@ -840,7 +1223,7 @@ def sources_html(msg: dict) -> str:
         tag = '<span class="tag">cited</span>' if cited else ""
         out.append(
             f'<div class="src{" cited" if cited else ""}"><div class="src-head">'
-            f'<span>[{i}] {html.escape(hit["source"])}{page}{tag}</span>'
+            f'<span>[{prefix}{i}] {html.escape(hit["source"])}{page}{tag}</span>'
             f'<span class="src-meta">relevance {int(hit["score"] * 100)}%</span></div>'
             f'<div class="src-text">{snippet}</div></div>'
         )
@@ -855,6 +1238,8 @@ def render(msg: dict, idx: int = -1, show_followups: bool = False) -> None:
                 st.caption(f"⚠️ {msg['limitations']}")
             if msg["confidence"] > 0:
                 st.markdown(confidence_html(msg), unsafe_allow_html=True)
+            if msg.get("rewritten"):
+                st.caption(f"🔎 Searched for: {msg['rewritten']}")
             if msg["hits"]:
                 with st.expander(f"📚 Sources ({len(msg['hits'])})"):
                     st.markdown(sources_html(msg), unsafe_allow_html=True)
@@ -867,6 +1252,111 @@ def render(msg: dict, idx: int = -1, show_followups: bool = False) -> None:
                     )
 
 
+# ---------------------------------------------------------------- evaluation
+def hit_dicts(hits) -> list[dict]:
+    return [
+        {"source": h.chunk.source, "page": h.chunk.page, "text": h.chunk.text, "score": h.score}
+        for h in hits
+    ]
+
+
+def evaluation_view() -> None:
+    st.subheader("📊 Retrieval evaluation")
+    st.caption(
+        "Checks whether the right document is retrieved for each test question. Runs locally with "
+        "no API calls. One test per line: `question | document-name`. This measures retrieval only, "
+        "not answer quality."
+    )
+    default = "\n".join(f"{q} | {src}" for q, src in DEFAULT_QUESTIONS)
+    text = st.text_area("Test questions", default, height=240)
+    k = st.slider("k (for Hit@k)", 1, 5, 3)
+    if st.button("Run evaluation", type="primary"):
+        questions = parse_questions(text)
+        unknown = sorted({q["source"] for q in questions} - set(all_sources))
+        if not questions:
+            st.warning("Add at least one line in the form `question | document-name`.")
+        else:
+            if unknown:
+                st.warning(f"These documents are not in the knowledge base: {', '.join(unknown)}")
+            summary, rows = evaluate(retriever, questions, k)
+            st.markdown("**Summary** (higher is better)")
+            st.dataframe(
+                [{**r, **{c: f"{r[c]:.0%}" for c in r if c.startswith("Hit")}, "MRR": f"{r['MRR']:.2f}"}
+                 for r in summary],
+                hide_index=True, width="stretch",
+            )
+            st.markdown("**Rank of the expected document per question** (1 = best, - = not in top 10)")
+            st.dataframe(rows, hide_index=True, width="stretch")
+
+
+def compare_view() -> None:
+    st.subheader("⚖️ Compare two documents")
+    st.caption("Ask one question and see how two documents answer it, side by side.")
+    if len(all_sources) < 2:
+        st.info("Add at least two documents (sample set or your uploads) to use this view.")
+        return
+    col_a, col_b = st.columns(2)
+    doc_a = col_a.selectbox("Document A", all_sources, index=0, key="cmp_a")
+    doc_b = col_b.selectbox("Document B", all_sources, index=1, key="cmp_b")
+    question = st.text_input("What do you want to compare?", placeholder="e.g. first-line treatment and monitoring")
+    if st.button("Compare", type="primary") and question.strip():
+        if doc_a == doc_b:
+            st.warning("Choose two different documents.")
+        elif detect_pii(question):
+            st.warning("Please remove personal identifiers from your question.")
+        elif not api_key:
+            st.warning("Enter your Groq API key in the sidebar (or add it to Streamlit secrets).")
+        elif st.session_state["asked_total"] >= MAX_QUESTIONS:
+            st.warning("Session question limit reached. Reload the page to start a new session.")
+        else:
+            st.session_state["asked_total"] += 1
+            try:
+                with st.spinner("Comparing documents…"):
+                    result = compare_documents(
+                        retriever, api_key, FAST_MODEL, model, question, doc_a, doc_b
+                    )
+                st.session_state["compare"] = {**result, "doc_a": doc_a, "doc_b": doc_b, "question": question}
+            except Exception as exc:
+                st.error(f"The language model request failed: `{exc}`")
+
+    res = st.session_state.get("compare")
+    if not res:
+        return
+    st.markdown(f"#### {html.escape(res['question'])}")
+    if res["query"]:
+        st.caption(f"🔎 Searched for: {res['query']}")
+    if res["summary"]:
+        st.info(res["summary"])
+    if res["agreements"]:
+        st.markdown("**Where they agree**")
+        for item in res["agreements"]:
+            st.markdown(f"- {item}")
+    if res["differences"]:
+        st.markdown("**Where they differ**")
+        for d in res["differences"]:
+            st.markdown(f"**{d['topic']}**")
+            left, right = st.columns(2)
+            left.markdown(f"<small>{html.escape(res['doc_a'])}</small>\n\n{d['a']}", unsafe_allow_html=True)
+            right.markdown(f"<small>{html.escape(res['doc_b'])}</small>\n\n{d['b']}", unsafe_allow_html=True)
+    if res["gaps"]:
+        st.caption(f"⚠️ {res['gaps']}")
+    for label, name, hits in (("A", res["doc_a"], res["hits_a"]), ("B", res["doc_b"], res["hits_b"])):
+        if hits:
+            with st.expander(f"📚 Passages from {name}"):
+                st.markdown(
+                    sources_html({"hits": hit_dicts(hits), "used_sources": [], "terms": query_terms(res["question"])}, label),
+                    unsafe_allow_html=True,
+                )
+
+
+if view == "⚖️ Compare":
+    compare_view()
+    st.stop()
+
+if view == "📊 Evaluation":
+    evaluation_view()
+    st.stop()
+
 # ---------------------------------------------------------------- history
 prompt = st.chat_input("Ask a clinical question…") or st.session_state.pop("pending", None)
 
@@ -877,7 +1367,7 @@ if not st.session_state["messages"] and not prompt:
     st.markdown("**Try a question**")
     cols = st.columns(2)
     for i, q in enumerate(EXAMPLE_QUESTIONS):
-        cols[i % 2].button(q, key=f"ex{i}", on_click=queue_question, args=(q,), use_container_width=True)
+        cols[i % 2].button(q, key=f"ex{i}", on_click=queue_question, args=(q,), width="stretch")
 
 last = len(st.session_state["messages"]) - 1
 for i, m in enumerate(st.session_state["messages"]):
@@ -894,7 +1384,10 @@ if prompt:
         )
     elif not api_key:
         st.warning("Enter your Groq API key in the sidebar (or add it to Streamlit secrets).")
+    elif st.session_state["asked_total"] >= MAX_QUESTIONS:
+        st.warning("This session reached its question limit. Reload the page to start a new session.")
     else:
+        st.session_state["asked_total"] += 1
         user_msg = {"role": "user", "content": prompt}
         st.session_state["messages"].append(user_msg)
         render(user_msg)
@@ -906,24 +1399,30 @@ if prompt:
             query = f"{prior[-1]} {prompt}"
 
         with st.spinner("Searching the knowledge base…"):
-            hits = retriever.search(query, k=top_k, sources=active_sources)
+            ret = retrieve(retriever, api_key, FAST_MODEL, query, top_k, active_sources, smart)
 
-        retr = retrieval_confidence(hits)
-        hit_dicts = [
-            {"source": h.chunk.source, "page": h.chunk.page, "text": h.chunk.text, "score": h.score}
-            for h in hits
-        ]
-        base = {"role": "assistant", "terms": query_terms(query), "follow_ups": [], "limitations": ""}
+        rewritten = ret.rewritten if ret.rewritten and ret.rewritten != query else ""
+        base = {
+            "role": "assistant", "terms": query_terms(f"{query} {rewritten}"),
+            "follow_ups": [], "limitations": "", "rewritten": rewritten,
+        }
 
-        if not hits:
+        if not ret.hits and not ret.closest:
             reply = {
                 **base, "hits": [], "used_sources": [], "confidence": 0.0, "retrieval": 0.0, "llm": 0.0,
                 "content": "I couldn't find relevant passages in the selected documents for this question.",
             }
-        elif retr < MIN_EVIDENCE:
+        elif not ret.hits:
             reply = {
-                **base, "hits": hit_dicts, "used_sources": [], "confidence": round(retr, 3),
-                "retrieval": retr, "llm": 0.0,
+                **base, "hits": hit_dicts(ret.closest), "used_sources": [], "confidence": 0.0,
+                "retrieval": 0.0, "llm": 0.0,
+                "content": "The selected documents don't appear to contain evidence that answers this "
+                "question. The closest passages are shown below, but they were judged not relevant.",
+            }
+        elif ret.confidence < MIN_EVIDENCE:
+            reply = {
+                **base, "hits": hit_dicts(ret.hits), "used_sources": [],
+                "confidence": round(ret.confidence, 3), "retrieval": ret.confidence, "llm": 0.0,
                 "content": "The loaded documents don't contain strong enough evidence to answer this "
                 "reliably. The closest passages are shown below. Try rephrasing, or upload a source "
                 "that covers this topic.",
@@ -935,13 +1434,13 @@ if prompt:
             ]
             try:
                 with st.spinner("Synthesizing answer…"):
-                    result = ask_llm(api_key, model, prompt, hits, history, style)
+                    result = ask_llm(api_key, model, prompt, ret.hits, history, style, language)
                 reply = {
-                    **base, "hits": hit_dicts,
+                    **base, "hits": hit_dicts(ret.hits),
                     "content": result["answer"] or "No answer was generated.",
                     "used_sources": result["used_sources"],
-                    "confidence": combine_confidence(retr, result["llm_confidence"]),
-                    "retrieval": retr, "llm": result["llm_confidence"],
+                    "confidence": combine_confidence(ret.confidence, result["llm_confidence"]),
+                    "retrieval": ret.confidence, "llm": result["llm_confidence"],
                     "limitations": result["limitations"], "follow_ups": result["follow_ups"],
                 }
             except Exception as exc:  # network / auth / rate limit
@@ -970,5 +1469,12 @@ if st.session_state["messages"]:
             data=conversation_to_markdown(st.session_state["messages"]),
             file_name="clinicallens-conversation.md",
             mime="text/markdown",
-            use_container_width=True,
+            width="stretch",
+        )
+        st.download_button(
+            "⬇️ Export report (.pdf)",
+            data=conversation_to_pdf(st.session_state["messages"]),
+            file_name="clinicallens-report.pdf",
+            mime="application/pdf",
+            width="stretch",
         )
